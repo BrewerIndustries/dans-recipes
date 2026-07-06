@@ -512,4 +512,9 @@ function showError(msg) {
   content.innerHTML=`<p style="text-align:center;color:var(--color-muted);padding:3rem;">${msg}</p>`;
 }
 
+// auth.js calls this when the login state changes. The Edit button is rendered
+// inline (gated on isLoggedIn()), so re-render the recipe so it appears/hides
+// immediately on login/logout instead of only after a page reload.
+function onAuthChange() { if (currentRecipe) render(currentRecipe); }
+
 loadRecipe();

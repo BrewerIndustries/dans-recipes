@@ -37,6 +37,11 @@ app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], all
 _sessions: set[str] = set()
 
 def require_auth(request: Request):
+    # Programmatic clients (e.g. Jarvis staging approved recipes) authenticate
+    # with an X-API-Key header; browser clients use the session cookie.
+    api_key = config.get("api_key")
+    if api_key and request.headers.get("X-API-Key") == api_key:
+        return
     token = request.cookies.get("session")
     if not token or token not in _sessions:
         raise HTTPException(status_code=401, detail="Unauthorized")

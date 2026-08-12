@@ -30,7 +30,8 @@ Keys: `admin_password` (default `changeme`), `api_key`, `secret_key`, `db_path`
 (default `data/dans-recipes.db`), `port` (default `5050`). `config.yaml` is gitignored.
 
 - App serves `index.html` at `/`, `recipe.html` at `/recipe/{id}`, and also `/sourdough`.
-- Static mounts: `/css`, `/js`, `/data`, `/source-images`, `/recipe-images`.
+- Static mounts: `/css`, `/js`, `/data`. Images (`/recipe-images/*`, `/source-images/*`) are
+  **dynamic routes served from the DB**, not static mounts.
 - Auth: `POST /api/auth/login` sets an in-memory session cookie (30d). Sessions live in a
   process-local `set` — **all logins drop on restart**. Writes require the `session` cookie
   (`require_auth` dependency); GET endpoints are public.
@@ -43,6 +44,7 @@ Keys: `admin_password` (default `changeme`), `api_key`, `secret_key`, `db_path`
 | `sourdough_log`     | bake log: name, dates, flour/water/starter_used (REAL), ranking, notes, recipe_id. |
 | `recipe_made_log`   | "made on" entries per recipe (FK, cascade delete).                        |
 | `recipe_comments`   | free-text comments per recipe (FK, cascade delete).                       |
+| `recipe_images`     | image **bytes** stored in-DB (BLOB): filename (PK), recipe_id, kind (`recipe`/`source`), content_type, data. This is the image store — no files on disk. |
 
 - `tags`, `sections`, `variations` are stored as **JSON strings**; `_deserialize()` parses
   them on read. `create_recipe`/`update_recipe` re-serialize with `json.dumps`.
@@ -56,6 +58,18 @@ Keys: `admin_password` (default `changeme`), `api_key`, `secret_key`, `db_path`
 - Recipes CRUD: `/api/recipes` (GET list w/ `?category=&tag=&q=`, POST), `/api/recipes/{id}` (GET/PUT/DELETE).
 - Images: `POST /api/recipes/{id}/image` (upload), `/source-image`, and `/fetch-photo`
   (grabs og:image via the **Microlink** API `api.microlink.io` — needs outbound internet).
+- **Images live in the DB, not on disk.** All photo bytes are stored in the `recipe_images`
+  BLOB table and served back out by `GET /recipe-images/{filename}` / `/source-images/{filename}`
+  (dynamic routes reading the DB — *not* StaticFiles). `recipes.image` holds the served path
+  (`/recipe-images/{id}.{ext}`); `recipes.source_image` holds the bare filename. Uploads and
+  `fetch-photo` go through `_store_image()`; external URLs on create/update are pulled into the
+  DB by `localize_recipe_images()` (download via `_download_image()`, on failure the URL is kept,
+  logged not lost). `_store_image()` clears the prior image of that kind so a changed extension
+  can't orphan a blob; `delete_recipe` cascades to `recipe_images`.
+- **Startup migration** `migrate_disk_images_to_db()` idempotently imports any legacy on-disk
+  images (old `data/recipe-images/`, `data/source-images/` files) into the DB — runs every boot,
+  skips already-imported files, leaves originals in place. One-off remote-URL backfill:
+  `python app.py --backfill-images` (idempotent).
 - Sourdough log, made log, comments, categories, tags (incl. rename/delete tag) — see `app.py`.
 
 ## Directory map
@@ -71,7 +85,7 @@ Keys: `admin_password` (default `changeme`), `api_key`, `secret_key`, `db_path`
 | `js/auth.js`      | Login modal, session state, `authFetch` 401 retry.              |
 | `js/fuse.min.js`  | Vendored Fuse.js.                                                |
 | `css/style.css`   | All styling.                                                     |
-| `data/`           | `index.json` + `recipes/*.json` (seed data); DB + images live here at runtime (gitignored). |
+| `data/`           | `index.json` + `recipes/*.json` (seed data); the runtime DB lives here (gitignored). Image bytes live *inside* the DB, not as files. Legacy `recipe-images/`/`source-images/` dirs, if present, are migration-only leftovers. |
 | `deploy/`         | systemd unit files (see below).                                 |
 
 ## Deployment

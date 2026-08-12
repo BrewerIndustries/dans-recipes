@@ -1,4 +1,4 @@
-import argparse, os, shutil, json, secrets
+import argparse, os, json, secrets, mimetypes
 from pathlib import Path
 import urllib.request, urllib.parse
 from fastapi import FastAPI, HTTPException, Request, UploadFile, File, Depends
@@ -68,17 +68,147 @@ async def auth_me(request: Request):
     token = request.cookies.get("session")
     return {"loggedIn": bool(token and token in _sessions)}
 
+# Legacy on-disk image dirs. Nothing is written here anymore — images now live
+# in the application database (see below). These paths are kept only so a
+# one-time startup migration can pull any pre-existing files into the DB.
 SOURCE_IMAGES_DIR = Path(config['db_path']).parent / "source-images"
 RECIPE_IMAGES_DIR = Path(config['db_path']).parent / "recipe-images"
-SOURCE_IMAGES_DIR.mkdir(exist_ok=True)
-RECIPE_IMAGES_DIR.mkdir(exist_ok=True)
+
+
+# ── Image persistence (in the application database) ────────────
+# House rule: every recipe photo is stored as bytes *in the app's own database*,
+# never as a loose file on disk and never as a bare external URL. So a photo
+# travels with the DB, survives a redeploy or a box wipe, and keeps working even
+# if the source website goes down. The original URL is kept only in `source_url`
+# for attribution. Images are served back out of the DB by the routes below;
+# `recipes.image` / `recipes.source_image` hold the *filename* those routes use.
+
+def _ext_from_content_type(content_type: str) -> str:
+    ct = (content_type or "").lower()
+    if "png" in ct: return ".png"
+    if "webp" in ct: return ".webp"
+    if "gif" in ct: return ".gif"
+    if "svg" in ct: return ".svg"
+    if "pdf" in ct: return ".pdf"
+    return ".jpg"
+
+def _content_type_from_ext(ext: str) -> str:
+    return mimetypes.guess_type(f"x{ext}")[0] or "application/octet-stream"
+
+def _is_remote_url(value) -> bool:
+    return isinstance(value, str) and value.strip().lower().startswith(("http://", "https://"))
+
+def _download_image(img_url: str) -> tuple[str, bytes]:
+    """Fetch an external image; return (content_type, bytes).
+    Raises on network/IO failure so callers can decide whether to keep the URL."""
+    req = urllib.request.Request(img_url.strip(), headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=15) as r:
+        content_type = r.headers.get("content-type", "image/jpeg").split(";")[0].strip()
+        return content_type, r.read()
+
+def _store_image(recipe_id: str, kind: str, content_type: str, data: bytes) -> str:
+    """Persist image bytes in the DB under `{stem}{ext}` and return that filename.
+    Clears any prior image of the same kind so a changed extension can't orphan a
+    blob. `kind` is 'recipe' or 'source'; source filenames get a `-source` stem."""
+    stem = recipe_id if kind == "recipe" else f"{recipe_id}-source"
+    filename = f"{stem}{_ext_from_content_type(content_type)}"
+    db.delete_recipe_images(recipe_id, kind)
+    db.put_image(filename, recipe_id, kind, content_type, data)
+    return filename
+
+def localize_recipe_images(id: str, data: dict) -> dict:
+    """If `image`/`source_image` point at external URLs, download the bytes into
+    the DB and rewrite the fields to our own filenames. Mutates and returns
+    `data`. On download failure the original URL is left untouched (better a
+    hot-link than no image)."""
+    if _is_remote_url(data.get("image")):
+        try:
+            ct, blob = _download_image(data["image"])
+            fname = _store_image(id, "recipe", ct, blob)
+            data["image"] = f"/recipe-images/{fname}"
+        except Exception as e:
+            print(f"[localize] recipe {id}: failed to fetch image {data['image']!r}: {e}")
+    if _is_remote_url(data.get("source_image")):
+        try:
+            ct, blob = _download_image(data["source_image"])
+            fname = _store_image(id, "source", ct, blob)
+            data["source_image"] = fname
+        except Exception as e:
+            print(f"[localize] recipe {id}: failed to fetch source_image {data['source_image']!r}: {e}")
+    return data
+
+def backfill_remote_images() -> int:
+    """One-off: walk every recipe and pull any image still linked to an external
+    URL into the DB. Returns the number of recipes updated."""
+    changed = 0
+    for row in db.get_all_recipes():
+        rid = row["id"]
+        recipe = db.get_recipe(rid)
+        if not recipe:
+            continue
+        before = (recipe.get("image"), recipe.get("source_image"))
+        localize_recipe_images(rid, recipe)
+        if (recipe.get("image"), recipe.get("source_image")) != before:
+            db.update_recipe(rid, recipe)
+            changed += 1
+            print(f"[backfill] {rid}: image={recipe.get('image')!r} source_image={recipe.get('source_image')!r}")
+    print(f"[backfill] done — {changed} recipe(s) updated.")
+    return changed
+
+def migrate_disk_images_to_db() -> int:
+    """Idempotent: import any pre-existing on-disk images (from the old file-based
+    store) into the DB. Safe to run on every startup — files already imported are
+    skipped, and the originals are left in place. Returns the count imported."""
+    imported = 0
+    for d, kind in ((RECIPE_IMAGES_DIR, "recipe"), (SOURCE_IMAGES_DIR, "source")):
+        if not d.exists():
+            continue
+        for f in sorted(d.iterdir()):
+            if not f.is_file() or f.name.startswith("."):
+                continue
+            if db.image_exists(f.name):
+                continue
+            stem = f.stem
+            if kind == "source" and stem.endswith("-source"):
+                recipe_id = stem[: -len("-source")]
+            else:
+                recipe_id = stem
+            content_type = _content_type_from_ext(f.suffix)
+            try:
+                db.put_image(f.name, recipe_id, kind, content_type, f.read_bytes())
+                imported += 1
+                print(f"[img-migrate] imported {f.name} ({kind}) for recipe {recipe_id}")
+            except Exception as e:
+                print(f"[img-migrate] failed on {f.name}: {e}")
+    if imported:
+        print(f"[img-migrate] done — {imported} image(s) imported into the DB.")
+    return imported
+
+# Pull any legacy on-disk images into the DB on startup (idempotent).
+migrate_disk_images_to_db()
 
 # Mount static directories
 app.mount("/css", StaticFiles(directory="css"), name="css")
 app.mount("/js", StaticFiles(directory="js"), name="js")
 app.mount("/data", StaticFiles(directory="data"), name="data")
-app.mount("/source-images", StaticFiles(directory=str(SOURCE_IMAGES_DIR)), name="source-images")
-app.mount("/recipe-images", StaticFiles(directory=str(RECIPE_IMAGES_DIR)), name="recipe-images")
+
+
+# ── Image serving (out of the DB) ──────────────────────────────
+@app.get("/recipe-images/{filename}")
+async def serve_recipe_image(filename: str):
+    img = db.get_image(filename)
+    if not img:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(content=img["data"], media_type=img["content_type"],
+                    headers={"Cache-Control": "public, max-age=31536000"})
+
+@app.get("/source-images/{filename}")
+async def serve_source_image(filename: str):
+    img = db.get_image(filename)
+    if not img:
+        raise HTTPException(status_code=404, detail="Not found")
+    return Response(content=img["data"], media_type=img["content_type"],
+                    headers={"Cache-Control": "public, max-age=31536000"})
 
 
 # ── HTML routes ────────────────────────────────────────────────
@@ -109,6 +239,7 @@ async def get_recipe(id: str):
 @app.post("/api/recipes", dependencies=[Depends(require_auth)])
 async def create_recipe(request: Request):
     data = await request.json()
+    localize_recipe_images(data["id"], data)
     id = db.create_recipe(data)
     return {"id": id}
 
@@ -117,6 +248,7 @@ async def update_recipe(id: str, request: Request):
     data = await request.json()
     if not db.get_recipe(id):
         raise HTTPException(status_code=404, detail="Not found")
+    localize_recipe_images(id, data)
     db.update_recipe(id, data)
     return {"ok": True}
 
@@ -161,10 +293,8 @@ async def upload_source_image(id: str, file: UploadFile = File(...)):
     if not db.get_recipe(id):
         raise HTTPException(status_code=404, detail="Not found")
     suffix = Path(file.filename).suffix.lower() or ".jpg"
-    dest = SOURCE_IMAGES_DIR / f"{id}{suffix}"
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
-    filename = f"{id}{suffix}"
+    content_type = file.content_type or _content_type_from_ext(suffix)
+    filename = _store_image(id, "source", content_type, await file.read())
     db.set_source_image(id, filename)
     return {"filename": filename}
 
@@ -173,10 +303,9 @@ async def upload_recipe_image(id: str, file: UploadFile = File(...)):
     if not db.get_recipe(id):
         raise HTTPException(status_code=404, detail="Not found")
     suffix = Path(file.filename).suffix.lower() or ".jpg"
-    dest = RECIPE_IMAGES_DIR / f"{id}{suffix}"
-    with dest.open("wb") as f:
-        shutil.copyfileobj(file.file, f)
-    url = f"/recipe-images/{id}{suffix}"
+    content_type = file.content_type or _content_type_from_ext(suffix)
+    filename = _store_image(id, "recipe", content_type, await file.read())
+    url = f"/recipe-images/{filename}"
     db.update_recipe(id, {**db.get_recipe(id), 'image': url})
     return {"url": url}
 
@@ -202,18 +331,13 @@ async def fetch_photo(id: str):
         raise HTTPException(status_code=502, detail=f"Microlink error: {e}")
     if not img_url:
         raise HTTPException(status_code=404, detail="No image found at that URL")
-    # Download the image
+    # Download our own copy of the image into the DB
     try:
-        req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as r:
-            content_type = r.headers.get("content-type", "image/jpeg")
-            ext = ".png" if "png" in content_type else ".webp" if "webp" in content_type else ".jpg"
-            dest = RECIPE_IMAGES_DIR / f"{id}{ext}"
-            with dest.open("wb") as f:
-                shutil.copyfileobj(r, f)
+        ct, blob = _download_image(img_url)
+        fname = _store_image(id, "recipe", ct, blob)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Image download failed: {e}")
-    url = f"/recipe-images/{id}{ext}"
+    url = f"/recipe-images/{fname}"
     db.update_recipe(id, {**recipe, "image": url})
     return {"url": url}
 
@@ -283,6 +407,11 @@ async def delete_tag(tag: str):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument("--backfill-images", action="store_true",
+                        help="Download local copies of any recipe images still linked to external URLs, then exit.")
     args = parser.parse_args()
+    if args.backfill_images:
+        backfill_remote_images()
+        raise SystemExit(0)
     port = args.port or config['port']
     uvicorn.run("app:app", host="0.0.0.0", port=port, reload=False)

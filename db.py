@@ -64,6 +64,14 @@ def init_db():
                 comment TEXT NOT NULL,
                 created_at TEXT DEFAULT (datetime('now'))
             );
+            CREATE TABLE IF NOT EXISTS recipe_images (
+                filename TEXT PRIMARY KEY,
+                recipe_id TEXT NOT NULL REFERENCES recipes(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,            -- 'recipe' | 'source'
+                content_type TEXT NOT NULL,
+                data BLOB NOT NULL,
+                updated_at TEXT DEFAULT (datetime('now'))
+            );
         """)
         conn.commit()
         # Migrations for columns added after initial deploy
@@ -187,7 +195,51 @@ def set_source_image(id, filename):
 
 def delete_recipe(id):
     with get_conn() as conn:
+        conn.execute("DELETE FROM recipe_images WHERE recipe_id=?", [id])
         conn.execute("DELETE FROM recipes WHERE id=?", [id])
+        conn.commit()
+
+# ── Recipe images (stored in-DB as BLOBs) ──────────────────────
+# The image bytes live in the application database, not on local disk, so a
+# photo travels with the DB and never depends on a file on the box or an
+# external URL. `filename` is what the frontend references
+# (`/recipe-images/{filename}` or `/source-images/{filename}`); `content_type`
+# is stored so serving needs no guessing.
+
+def put_image(filename, recipe_id, kind, content_type, data):
+    with get_conn() as conn:
+        conn.execute(
+            """INSERT INTO recipe_images (filename, recipe_id, kind, content_type, data, updated_at)
+               VALUES (?, ?, ?, ?, ?, datetime('now'))
+               ON CONFLICT(filename) DO UPDATE SET
+                   recipe_id=excluded.recipe_id, kind=excluded.kind,
+                   content_type=excluded.content_type, data=excluded.data,
+                   updated_at=datetime('now')""",
+            [filename, recipe_id, kind, content_type, sqlite3.Binary(data)]
+        )
+        conn.commit()
+
+def get_image(filename):
+    with get_conn() as conn:
+        row = conn.execute(
+            "SELECT content_type, data FROM recipe_images WHERE filename=?", [filename]
+        ).fetchone()
+    return dict(row) if row else None
+
+def image_exists(filename):
+    with get_conn() as conn:
+        row = conn.execute("SELECT 1 FROM recipe_images WHERE filename=?", [filename]).fetchone()
+    return row is not None
+
+def delete_recipe_images(recipe_id, kind=None):
+    """Remove stored image(s) for a recipe. Pass kind to clear only 'recipe' or
+    'source' images (used before storing a replacement so old extensions don't
+    linger as orphaned blobs)."""
+    with get_conn() as conn:
+        if kind:
+            conn.execute("DELETE FROM recipe_images WHERE recipe_id=? AND kind=?", [recipe_id, kind])
+        else:
+            conn.execute("DELETE FROM recipe_images WHERE recipe_id=?", [recipe_id])
         conn.commit()
 
 def get_categories():
